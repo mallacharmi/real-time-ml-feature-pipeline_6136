@@ -1,0 +1,70 @@
+# Environment files
+.env
+.env.*
+!.env.example
+
+# Python
+__pycache__/
+*.py[cod]
+*.pyo
+*.pyd
+*.egg-info/
+.pytest_cache/
+.mypy_cache/
+.venv/
+venv/
+
+# Logs
+*.log
+logs/
+
+# IDEs
+.vscode/
+.idea/
+*.swp
+
+# OS files
+.DS_Store
+Thumbs.db
+
+# Docker
+docker-data/
+tmp/
+*.pid
+
+# Flink
+flink-checkpoints/
+flink-savepoints/
+
+# Kafka
+kafka-data/
+zookeeper-data/
+
+# Streamlit
+.streamlit/secrets.toml
+
+# Build artifacts
+dist/
+build/
+target/
+
+# Coverage
+.coverage
+htmlcov/
+
+# Temporary files
+*.tmp
+*.bak
+
+# Node (if frontend uses Node)
+node_modules/
+npm-debug.log*
+
+# Jupyter
+.ipynb_checkpoints/
+
+# Secrets / Keys
+*.pem
+*.key
+*.crt
+secrets/

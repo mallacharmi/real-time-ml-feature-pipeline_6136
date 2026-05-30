@@ -1,0 +1,234 @@
+version: "3.8"
+
+services:
+  # ──────────────────────────────────────────────
+  # Zookeeper
+  # ──────────────────────────────────────────────
+  zookeeper:
+    image: confluentinc/cp-zookeeper:7.5.0
+    container_name: zookeeper
+    hostname: zookeeper
+    environment:
+      ZOOKEEPER_CLIENT_PORT: 2181
+      ZOOKEEPER_TICK_TIME: 2000
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "bash",
+          "-c",
+          "echo ruok | timeout 2 bash -c 'cat < /dev/null > /dev/tcp/localhost/2181'",
+        ]
+
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 20s
+    restart: unless-stopped
+
+  # ──────────────────────────────────────────────
+  # Kafka Broker
+  # ──────────────────────────────────────────────
+  kafka:
+    image: confluentinc/cp-kafka:7.5.0
+    container_name: kafka
+    hostname: kafka
+    depends_on:
+      zookeeper:
+        condition: service_healthy
+    ports:
+      - "9092:9092"
+      - "29092:29092"
+    environment:
+      KAFKA_BROKER_ID: 1
+      KAFKA_ZOOKEEPER_CONNECT: zookeeper:2181
+      KAFKA_ADVERTISED_LISTENERS: PLAINTEXT://kafka:9092,PLAINTEXT_HOST://localhost:29092
+      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: PLAINTEXT:PLAINTEXT,PLAINTEXT_HOST:PLAINTEXT
+      KAFKA_INTER_BROKER_LISTENER_NAME: PLAINTEXT
+      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: 1
+      KAFKA_AUTO_CREATE_TOPICS_ENABLE: "false"
+      KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS: 0
+      KAFKA_LOG_RETENTION_HOURS: 24
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "bash",
+          "-c",
+          "kafka-topics --bootstrap-server localhost:9092 --list",
+        ]
+      interval: 15s
+      timeout: 10s
+      retries: 10
+      start_period: 30s
+    restart: unless-stopped
+
+  # ──────────────────────────────────────────────
+  # Kafka Topic Initializer
+  # ──────────────────────────────────────────────
+  kafka-init:
+    image: confluentinc/cp-kafka:7.5.0
+    container_name: kafka-init
+    depends_on:
+      kafka:
+        condition: service_healthy
+    volumes:
+      - ./scripts/create-topics.sh:/create-topics.sh
+    entrypoint: ["/bin/bash", "/create-topics.sh"]
+    restart: "no"
+
+  # ──────────────────────────────────────────────
+  # Flink Job Manager
+  # ──────────────────────────────────────────────
+  flink-jobmanager:
+    build:
+      context: ./flink-cluster
+      dockerfile: Dockerfile
+    container_name: flink-jobmanager
+    hostname: flink-jobmanager
+    command: jobmanager
+    ports:
+      - "8081:8081"
+    environment:
+      FLINK_PROPERTIES: |
+        jobmanager.rpc.address: flink-jobmanager
+        taskmanager.numberOfTaskSlots: 8
+        parallelism.default: 1
+        state.backend: filesystem
+        state.checkpoints.dir: file:///tmp/flink-checkpoints
+        execution.checkpointing.interval: 30s
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "curl",
+          "-f",
+          "http://localhost:8081/overview"
+        ]
+      interval: 15s
+      timeout: 10s
+      retries: 10
+      start_period: 30s
+    restart: unless-stopped
+
+  # ──────────────────────────────────────────────
+  # Flink Task Manager
+  # ──────────────────────────────────────────────
+  flink-taskmanager:
+    build:
+      context: ./flink-cluster
+      dockerfile: Dockerfile
+    container_name: flink-taskmanager
+    hostname: flink-taskmanager
+    command: taskmanager
+    depends_on:
+      flink-jobmanager:
+        condition: service_healthy
+    environment:
+      FLINK_PROPERTIES: |
+        jobmanager.rpc.address: flink-jobmanager
+        taskmanager.numberOfTaskSlots: 8
+        parallelism.default: 1
+        state.backend: filesystem
+        state.checkpoints.dir: file:///tmp/flink-checkpoints
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "bash",
+          "-c",
+          "echo healthy"
+        ]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 20s
+    restart: unless-stopped
+
+  # ──────────────────────────────────────────────
+  # Flink Job Submitter (PyFlink)
+  # ──────────────────────────────────────────────
+  flink-job:
+    build:
+      context: ./flink-job
+      dockerfile: Dockerfile
+    container_name: flink-job
+    depends_on:
+      kafka-init:
+        condition: service_completed_successfully
+      flink-jobmanager:
+        condition: service_healthy
+      flink-taskmanager:
+        condition: service_healthy
+    environment:
+      BOOTSTRAP_SERVERS: ${BOOTSTRAP_SERVERS:-kafka:9092}
+      USER_EVENTS_TOPIC: ${USER_EVENTS_TOPIC:-user-events}
+      CONTENT_METADATA_TOPIC: ${CONTENT_METADATA_TOPIC:-content-metadata}
+      FEATURE_STORE_TOPIC: ${FEATURE_STORE_TOPIC:-feature-store}
+      FLINK_JOBMANAGER_HOST: flink-jobmanager
+      FLINK_JOBMANAGER_PORT: 8081
+      WATERMARK_DELAY_SECONDS: ${WATERMARK_DELAY_SECONDS:-30}
+      TUMBLING_WINDOW_MINUTES: ${TUMBLING_WINDOW_MINUTES:-60}
+      SLIDING_WINDOW_MINUTES: ${SLIDING_WINDOW_MINUTES:-15}
+      SLIDING_WINDOW_SLIDE_MINUTES: ${SLIDING_WINDOW_SLIDE_MINUTES:-5}
+    healthcheck:
+      test: ["CMD", "bash", "-c", "curl -sf http://flink-jobmanager:8081/jobs | grep -q RUNNING"]
+      interval: 30s
+      timeout: 15s
+      retries: 10
+      start_period: 60s
+    restart: on-failure  # submitter: exits after SQL submission, tail -f keeps it alive
+
+  # ──────────────────────────────────────────────
+  # Data Producer
+  # ──────────────────────────────────────────────
+  producer:
+    build:
+      context: ./producer
+      dockerfile: Dockerfile
+    container_name: producer
+    depends_on:
+      kafka-init:
+        condition: service_completed_successfully
+    environment:
+      BOOTSTRAP_SERVERS: ${BOOTSTRAP_SERVERS:-kafka:9092}
+      USER_EVENTS_TOPIC: ${USER_EVENTS_TOPIC:-user-events}
+      CONTENT_METADATA_TOPIC: ${CONTENT_METADATA_TOPIC:-content-metadata}
+      LATE_EVENT_RATIO: ${LATE_EVENT_RATIO:-0.05}
+      EVENTS_PER_SECOND: ${EVENTS_PER_SECOND:-2}
+      TIME_ACCELERATION_FACTOR: ${TIME_ACCELERATION_FACTOR:-60}
+    healthcheck:
+      test: ["CMD", "python", "-c", "import os; open('/tmp/producer.healthy')"]
+      interval: 20s
+      timeout: 10s
+      retries: 5
+      start_period: 15s
+    restart: unless-stopped
+
+  # ──────────────────────────────────────────────
+  # Observability Dashboard
+  # ──────────────────────────────────────────────
+  dashboard:
+    build:
+      context: ./dashboard
+      dockerfile: Dockerfile
+    container_name: dashboard
+    depends_on:
+      kafka:
+        condition: service_healthy
+    ports:
+      - "8501:8501"
+    environment:
+      BOOTSTRAP_SERVERS: ${BOOTSTRAP_SERVERS:-kafka:9092}
+      FEATURE_STORE_TOPIC: ${FEATURE_STORE_TOPIC:-feature-store}
+      USER_EVENTS_TOPIC: ${USER_EVENTS_TOPIC:-user-events}
+      METRICS_TOPIC: ${METRICS_TOPIC:-flink-metrics}
+    healthcheck:
+      test: ["CMD", "curl", "-sf", "http://localhost:8501/_stcore/health"]
+      interval: 20s
+      timeout: 10s
+      retries: 10
+      start_period: 40s
+    restart: unless-stopped
